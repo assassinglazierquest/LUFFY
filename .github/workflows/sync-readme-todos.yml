@@ -1,0 +1,155 @@
+name: Sync README TODO list
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out dev history
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Update TODO entries from changed Python files
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", "origin/main..HEAD", "--", "*.py"],
+              text=True,
+          ).splitlines()
+          changed = sorted(p for p in changed if p.endswith(".py"))
+          print("Changed Python files:", changed)
+
+          todo_re = re.compile(r"#\s*TODO\b(.*)")
+
+          def parse_todos(path):
+              entries = []
+              with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                  for line_number, line in enumerate(handle, 1):
+                      match = todo_re.search(line)
+                      if not match:
+                          continue
+                      text = match.group(1).strip()
+                      if text.startswith(":"):
+                          text = text[1:].lstrip()
+                      entries.append((line_number, text))
+              return entries
+
+          # Scan every Python file, but only replace entries for files changed
+          # between main and dev. All other baseline entries remain untouched.
+          all_todos = {}
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = sorted(d for d in dirnames if d != ".git")
+              for filename in sorted(filenames):
+                  if not filename.endswith(".py"):
+                      continue
+                  full_path = Path(dirpath) / filename
+                  rel_path = full_path.relative_to(root).as_posix()
+                  all_todos[rel_path] = parse_todos(full_path)
+
+          readme_path = root / "README.md"
+          readme = readme_path.read_text(encoding="utf-8")
+          title = "### 📝 Complete TODO List"
+          assert readme.count(title) == 1
+          entry_re = re.compile(r"^- \[ \] \*\*(.+):(\d+)\*\* - (.*)$")
+          lines = readme.splitlines()
+          title_index = lines.index(title)
+          contributing_index = lines.index("## 🤝 Contributing")
+          entry_indices = [
+              i for i in range(title_index + 1, contributing_index)
+              if entry_re.match(lines[i])
+          ]
+          assert entry_indices, "No baseline TODO entries found"
+          first_entry = entry_indices[0]
+          last_entry = entry_indices[-1]
+          assert len(entry_indices) == last_entry - first_entry + 1, "TODO entries are not contiguous"
+
+          baseline = []
+          for i in entry_indices:
+              match = entry_re.match(lines[i])
+              path, line_number, text = match.groups()
+              baseline.append((path, int(line_number), text))
+          baseline_keys = [(path, line_number) for path, line_number, _ in baseline]
+          assert baseline_keys == sorted(baseline_keys), "Baseline TODO list is not sorted"
+
+          changed_set = set(changed)
+          updated = [entry for entry in baseline if entry[0] not in changed_set]
+          for path in changed:
+              for line_number, text in all_todos.get(path, []):
+                  updated.append((path, line_number, text))
+          updated.sort(key=lambda entry: (entry[0], entry[1]))
+
+          expected = {
+              "luffy/deepscaler/utils.py": [
+                  (45, "Add logging for API calls and errors"),
+                  (46, "Support batch processing for multiple prompts"),
+                  (47, "Add timeout configuration for API calls"),
+                  (107, "Implement Vertex AI initialization and authentication"),
+                  (108, "Configure safety settings for content generation"),
+                  (109, "Set up GenerativeModel with proper system instructions"),
+                  (110, "Implement retry logic with exponential backoff"),
+                  (111, "Add comprehensive error handling for API access issues"),
+                  (112, "Handle rate limiting and quota management"),
+                  (113, "Implement response validation and text extraction"),
+                  (114, "Add support for different generation configurations"),
+              ],
+              "luffy/verl/verl/protocol.py": [
+                  (114, "Optimize memory usage during tensor reshaping"),
+                  (115, "Add support for different tensor types and shapes"),
+                  (136, "Optimize tensor view operations for performance"),
+                  (137, "Add error handling for invalid batch dimensions"),
+                  (169, "(zhangchi.usc1992) add consistency check"),
+                  (265, "we can actually lift this restriction if needed"),
+                  (351, "(zhangchi.usc1992) whether to copy"),
+              ],
+          }
+          for path, wanted in expected.items():
+              actual = all_todos[path]
+              assert actual == wanted, f"Unexpected TODO extraction for {path}: {actual!r}"
+
+          assert len(baseline) == 251, len(baseline)
+          assert len(updated) == 240, len(updated)
+          new_entry_lines = [
+              f"- [ ] **{path}:{line_number}** - {text}"
+              for path, line_number, text in updated
+          ]
+          new_lines = lines[:first_entry] + new_entry_lines + lines[last_entry + 1:]
+          new_readme = "\n".join(new_lines)
+          if readme.endswith("\n"):
+              new_readme += "\n"
+          readme_path.write_text(new_readme, encoding="utf-8")
+
+          import difflib
+          diff = list(difflib.unified_diff(
+              readme.splitlines(), new_readme.splitlines(),
+              fromfile="README.md (before)", tofile="README.md (after)",
+              lineterm="", n=1,
+          ))
+          print("\n".join(diff))
+          print(f"TODO entries: {len(baseline)} -> {len(updated)}")
+          PY
+
+      - name: Commit README update and remove this temporary workflow
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git rm .github/workflows/sync-readme-todos.yml
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "docs: update TODO list for dev changes"
+            git push origin HEAD:dev
+          fi
